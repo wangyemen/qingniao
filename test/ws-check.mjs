@@ -90,11 +90,47 @@ await pageB.evaluateOnNewDocument(() => {
   window.__responder = null;
   window.__lastReq = null;
   window.__failModels = new Set();
+  window.__tavilyCalls = 0; // 网页搜索（Tavily）的调用次数，用来断言"没配 Key 时真的没发请求"
+  window.__tavilyFail = null; // 置成 401/429 之类就能让假搜索按那个状态失败
   const enc = new TextEncoder();
   // 保留真实 fetch：只拦截"模型接口"，其余（version.txt、技能市场等）照常放行
   const realFetch = window.fetch.bind(window);
   window.fetch = async (url, opts) => {
     const u = String(url || "");
+    // 网页搜索（Tavily）：单独拦下来打桩，返回固定的假结果
+    if (/api\.tavily\.com\/search/i.test(u)) {
+      window.__tavilyCalls = (window.__tavilyCalls || 0) + 1;
+      let q = "";
+      let payload = {};
+      try {
+        payload = JSON.parse((opts && opts.body) || "{}") || {};
+        q = payload.query || "";
+      } catch (_) {}
+      // 把请求体关键字段记下来：测试要断言"按设置带上了条数与深度"
+      window.__lastTavily = {
+        query: q,
+        api_key: payload.api_key || "",
+        max_results: payload.max_results,
+        search_depth: payload.search_depth,
+        include_answer: payload.include_answer,
+      };
+      if (window.__tavilyFail) {
+        return { ok: false, status: Number(window.__tavilyFail) || 500, text: async () => "tavily-fail" };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            query: q,
+            answer: `直答：关于「${q}」的一段假直答。`,
+            results: [
+              { title: `结果一 · ${q} 的官方页面`, url: "https://example.com/a", content: "这是第一条假摘要。" },
+              { title: "结果二 · 相关说明", url: "https://example.com/b", content: "这是第二条假摘要。" },
+            ],
+          }),
+      };
+    }
     // 只拦模型接口，其它请求（version.txt / 技能市场 / 图片…）交给真实 fetch
     if (!/chat\/completions|\/models/i.test(u)) return realFetch(url, opts);
     let req = null;
@@ -1617,6 +1653,110 @@ await pageB.evaluate(() => {
 });
 await pageDlg.close().catch(() => {});
 await sleep(2000); // 等 SW 清理掉这份工作区，别影响后面的断言
+
+// ---------- ㉔ 网页搜索（Tavily）----------
+// 用户要求：AI 可以直接调用搜索工具；**没有添加 API 就默认不启用搜索**；
+// 添加 API 之后由设置里的开关决定开不开；目前用 Tavily。
+// 这里复用工作区 A 的页面（不新建工作区，免得影响后面"关页后工作区消失"的断言）。
+await pageA1.bringToFront();
+await sleep(500);
+
+// ① 先单独验"可用性判定"这套规则本身（设置页与运行时共用 searchAvailability）
+const searchGate = await pageB.evaluate(async () => {
+  const mod = await import(chrome.runtime.getURL("lib/storage.js"));
+  return {
+    noKey: mod.searchAvailability({ tavilyApiKey: "", searchEnabled: true }),
+    off: mod.searchAvailability({ tavilyApiKey: "tvly-x", searchEnabled: false }),
+    on: mod.searchAvailability({ tavilyApiKey: "tvly-x", searchEnabled: true }),
+  };
+});
+check(
+  "没配 Key 时搜索一律不可用（哪怕开关是开的）",
+  searchGate.noKey.on === false && searchGate.noKey.need === "key",
+  JSON.stringify(searchGate.noKey)
+);
+check(
+  "配了 Key 但开关关着也不可用",
+  searchGate.off.on === false && searchGate.off.need === "switch",
+  JSON.stringify(searchGate.off)
+);
+check("配了 Key + 开关打开才可用", searchGate.on.on === true, JSON.stringify(searchGate.on));
+
+// 假 AI：听到"搜一下"就输出 search 动作；拿到结果（或"未启用"的提示）就收尾
+await pageB.evaluate(() => {
+  window.__tavilySeen = "";
+  window.__responder = (req) => {
+    const msgs = (req && req.messages) || [];
+    const lastMsg = msgs[msgs.length - 1] || {};
+    const last = typeof lastMsg.content === "string" ? lastMsg.content : "";
+    if (/【搜索结果】|网页搜索未启用|网页搜索开关没开/.test(last)) {
+      window.__tavilySeen = last;
+      return [{ content: "搜索这一步看完了。" }];
+    }
+    return [
+      {
+        content:
+          "我搜一下。\n```action\n" +
+          JSON.stringify({ action: "search", query: "青鸟 浏览器助手 最新版本" }) +
+          "\n```",
+      },
+    ];
+  };
+});
+
+const setSearchSettings = (patch) =>
+  pageB.evaluate(async (p) => {
+    const got = await chrome.storage.local.get("ai_browser_settings");
+    const s = got.ai_browser_settings;
+    Object.assign(s, p);
+    await chrome.storage.local.set({ ai_browser_settings: s });
+    window.__tavilyCalls = 0;
+    window.__tavilySeen = "";
+  }, patch);
+
+// ② 默认状态（没有 Key）→ 动作被拒，而且**一次网络请求都不发**
+await setSearchSettings({ tavilyApiKey: "", searchEnabled: false });
+await send("搜一下青鸟的最新版本", "好。");
+let sv = await pageB.evaluate(() => ({ seen: window.__tavilySeen, calls: window.__tavilyCalls }));
+check("没配 Key：AI 得到「网页搜索未启用」而不是硬搜", /网页搜索未启用/.test(sv.seen), JSON.stringify((sv.seen || "").slice(-140)));
+check("没配 Key：确实没有向 Tavily 发请求", sv.calls === 0, "calls=" + sv.calls);
+
+// ③ 有 Key 但开关关着 → 仍然不可用、也不发请求
+await setSearchSettings({ tavilyApiKey: "tvly-test-key", searchEnabled: false });
+await send("再搜一下青鸟的最新版本", "好。");
+sv = await pageB.evaluate(() => ({ seen: window.__tavilySeen, calls: window.__tavilyCalls }));
+check("配了 Key 但开关关着：提示「网页搜索开关没开」", /网页搜索开关没开/.test(sv.seen), JSON.stringify((sv.seen || "").slice(-140)));
+check("配了 Key 但开关关着：仍然不发请求", sv.calls === 0, "calls=" + sv.calls);
+
+// ④ 有 Key + 开关打开 → 真的搜，结果进【搜索结果】
+await setSearchSettings({
+  tavilyApiKey: "tvly-test-key",
+  searchEnabled: true,
+  tavilyMaxResults: 5,
+  tavilyDepth: "basic",
+  tavilyIncludeAnswer: true,
+});
+await send("帮我搜一下青鸟的最新版本", "好。");
+sv = await pageB.evaluate(() => ({
+  seen: window.__tavilySeen,
+  calls: window.__tavilyCalls,
+  last: window.__lastTavily,
+}));
+check("配好 Key + 开关打开：真的调用了一次 Tavily", sv.calls === 1, "calls=" + sv.calls);
+check(
+  "搜索结果进了【搜索结果】段落（标题 + 网址 + 直答）",
+  /【搜索结果】/.test(sv.seen) && /结果一/.test(sv.seen) && /https:\/\/example\.com\/a/.test(sv.seen) && /直答/.test(sv.seen),
+  JSON.stringify((sv.seen || "").slice(-300))
+);
+check(
+  "请求按设置带上了条数/深度/Key",
+  !!sv.last && sv.last.max_results === 5 && sv.last.search_depth === "basic" && /^tvly-/.test(sv.last.api_key || ""),
+  JSON.stringify(sv.last)
+);
+
+await pageB.evaluate(() => {
+  window.__responder = null;
+});
 
 // ---------- ⑤ 关标签页 → 工作区消失 + 会话删除 ----------
 // 注意：先按"工作区 id"过滤，跟历史里堆积的会话无关
