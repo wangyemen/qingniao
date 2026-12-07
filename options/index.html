@@ -105,6 +105,62 @@
         接管不到 —— 真卡在那儿时会明确告诉你（侧栏也不会再干等，读页面超过十几秒就撒手报情况）。
       </p>
     </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>网页搜索（Tavily）</h2>
+      </div>
+      <div class="row">
+        <label class="field grow">
+          <span>Tavily API Key</span>
+          <input type="text" id="tavilyApiKey" placeholder="tvly-… 在 https://app.tavily.com 注册后拿到" spellcheck="false" />
+        </label>
+        <label class="field">
+          <span>接口地址</span>
+          <input type="text" id="tavilyBaseUrl" placeholder="https://api.tavily.com" spellcheck="false" />
+        </label>
+      </div>
+      <div class="row">
+        <label class="field">
+          <span>每条最多返回</span>
+          <select id="tavilyMaxResults">
+            <option value="3">3 条（最省）</option>
+            <option value="5">5 条（推荐）</option>
+            <option value="8">8 条</option>
+            <option value="10">10 条（最全）</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>搜索深度</span>
+          <select id="tavilyDepth">
+            <option value="basic">基础（快、省）</option>
+            <option value="advanced">深度（更全，慢一点）</option>
+          </select>
+        </label>
+        <label class="check">
+          <input type="checkbox" id="tavilyIncludeAnswer" />
+          <span>让 Tavily 顺手给一段直答</span>
+        </label>
+      </div>
+      <div class="row">
+        <label class="check" id="searchEnabledField">
+          <input type="checkbox" id="searchEnabled" />
+          <span>启用网页搜索（AI 可调用 search 动作联网查资料）</span>
+        </label>
+      </div>
+      <div class="row">
+        <button id="tavilyTestBtn" class="tiny" type="button">测试搜索</button>
+        <span id="tavilyTestStatus" class="hint"></span>
+      </div>
+      <p class="hint">
+        **没有填 Key，搜索一律不可用**（无论开关是否打开）—— 这是刻意的硬规则：没有凭据就不该假装能搜。
+        填好 Key 并打开开关后，AI 在对话里就会多一条 <code>{"action":"search","query":"关键词"}</code> 动作，
+        返回【搜索结果】（标题 / 网址 / 摘要，可能带一段直答）。<br />
+        搜索**不碰当前页面**：不需要指定标签页，也不会影响页面上的操作；页面上没有的信息（版本号、价格、
+        新闻、文档、某站点长什么样…）用它查，比"猜域名直接点"可靠得多。
+        「测试搜索」会用上面填的值真发一次最短查询，确认 Key、地址、额度都通。
+      </p>
+    </section>
     </div><!-- /pane-settings -->
 
     <!-- ===================== 技能市场 ===================== -->

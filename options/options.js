@@ -3,8 +3,9 @@ import {
   saveSettings,
   maskKey,
   uid,
+  searchAvailability,
 } from "../lib/storage.js";
-import { testKey, probeDomains, sanitizeKey, AGNES_DOMAINS } from "../lib/api.js";
+import { testKey, probeDomains, sanitizeKey, AGNES_DOMAINS, tavilyTest } from "../lib/api.js";
 
 const providerListEl = document.getElementById("providerList");
 const addProviderBtn = document.getElementById("addProviderBtn");
@@ -16,6 +17,16 @@ const autoCompressAtEl = document.getElementById("autoCompressAt");
 const dialogModeEl = document.getElementById("dialogMode");
 const dialogConfirmEl = document.getElementById("dialogConfirmAccept");
 const dialogPromptEl = document.getElementById("dialogPromptText");
+// 网页搜索（Tavily）
+const tavilyApiKeyEl = document.getElementById("tavilyApiKey");
+const tavilyBaseUrlEl = document.getElementById("tavilyBaseUrl");
+const tavilyMaxResultsEl = document.getElementById("tavilyMaxResults");
+const tavilyDepthEl = document.getElementById("tavilyDepth");
+const tavilyIncludeAnswerEl = document.getElementById("tavilyIncludeAnswer");
+const searchEnabledEl = document.getElementById("searchEnabled");
+const searchEnabledField = document.getElementById("searchEnabledField");
+const tavilyTestBtn = document.getElementById("tavilyTestBtn");
+const tavilyTestStatusEl = document.getElementById("tavilyTestStatus");
 const saveBtn = document.getElementById("saveBtn");
 const saveStatusEl = document.getElementById("saveStatus");
 
@@ -34,6 +45,14 @@ async function init() {
   addProviderBtn.addEventListener("click", addProvider);
   saveBtn.addEventListener("click", save);
   defaultProviderEl.addEventListener("change", renderDefaultModels);
+  // 填 Key 的同时立刻让开关变得可点（不用保存就能看到效果）
+  if (tavilyApiKeyEl) {
+    tavilyApiKeyEl.addEventListener("input", () => {
+      settings.tavilyApiKey = sanitizeKey(tavilyApiKeyEl.value);
+      renderSearch();
+    });
+  }
+  if (tavilyTestBtn) tavilyTestBtn.addEventListener("click", testSearch);
 }
 
 function render() {
@@ -46,6 +65,60 @@ function render() {
   if (dialogModeEl) dialogModeEl.value = ["ai", "auto", "off"].includes(settings.dialogMode) ? settings.dialogMode : "ai";
   if (dialogConfirmEl) dialogConfirmEl.value = settings.dialogConfirmAccept === true ? "true" : "false";
   if (dialogPromptEl) dialogPromptEl.value = typeof settings.dialogPromptText === "string" ? settings.dialogPromptText : "";
+  renderSearch();
+}
+
+// 网页搜索：填值 + 联动开关
+// 开关**没有 Key 时必须灰掉** —— 用户要求"没有添加 API 就默认不启用搜索"，
+// 直接画成不可用，比让用户勾完保存才发现"搜不了"要清楚得多（这条规则在运行时由
+// storage.js 的 searchAvailability() 再兜一次，两边同一套判断）。
+function renderSearch() {
+  if (tavilyApiKeyEl) tavilyApiKeyEl.value = typeof settings.tavilyApiKey === "string" ? settings.tavilyApiKey : "";
+  if (tavilyBaseUrlEl) tavilyBaseUrlEl.value = settings.tavilyBaseUrl || "https://api.tavily.com";
+  if (tavilyMaxResultsEl) tavilyMaxResultsEl.value = String(settings.tavilyMaxResults || 5);
+  if (tavilyDepthEl) tavilyDepthEl.value = settings.tavilyDepth === "advanced" ? "advanced" : "basic";
+  if (tavilyIncludeAnswerEl) tavilyIncludeAnswerEl.checked = settings.tavilyIncludeAnswer !== false;
+  if (searchEnabledEl) searchEnabledEl.checked = settings.searchEnabled === true;
+
+  const hasKey = !!(settings.tavilyApiKey && String(settings.tavilyApiKey).trim());
+  if (searchEnabledEl) searchEnabledEl.disabled = !hasKey;
+  if (tavilyTestStatusEl) {
+    if (!hasKey) {
+      tavilyTestStatusEl.textContent = "先填 API Key 才能测试";
+      tavilyTestStatusEl.className = "hint";
+    } else if (tavilyTestStatusEl.textContent === "先填 API Key 才能测试") {
+      tavilyTestStatusEl.textContent = "";
+    }
+  }
+}
+
+// 「测试搜索」用**表单里的值**跑一次最短查询（不用先保存），让用户在保存前就知道对不对。
+async function testSearch() {
+  if (!tavilyTestBtn) return;
+  tavilyTestBtn.disabled = true;
+  if (tavilyTestStatusEl) {
+    tavilyTestStatusEl.textContent = "正在测试…";
+    tavilyTestStatusEl.className = "hint";
+  }
+  try {
+    const r = await tavilyTest({
+      apiKey: sanitizeKey(tavilyApiKeyEl ? tavilyApiKeyEl.value : ""),
+      baseUrl: String((tavilyBaseUrlEl && tavilyBaseUrlEl.value) || "https://api.tavily.com").replace(/\/+$/, ""),
+      timeoutMs: 20000,
+    });
+    if (r.ok) {
+      tavilyTestStatusEl.textContent = `✓ 搜索可用（返回 ${r.count} 条：${(r.sample || "").slice(0, 40) || "（无标题）"}）`;
+      tavilyTestStatusEl.className = "save-status";
+    } else {
+      tavilyTestStatusEl.textContent = "✗ " + String(r.msg || "").slice(0, 200);
+      tavilyTestStatusEl.className = "save-status err";
+    }
+  } catch (err) {
+    tavilyTestStatusEl.textContent = "✗ 测试失败：" + ((err && err.message) || err);
+    tavilyTestStatusEl.className = "save-status err";
+  } finally {
+    tavilyTestBtn.disabled = false;
+  }
 }
 
 function providerCard(p, idx) {
@@ -514,6 +587,22 @@ async function save() {
     }
     if (dialogConfirmEl) settings.dialogConfirmAccept = dialogConfirmEl.value === "true";
     if (dialogPromptEl) settings.dialogPromptText = String(dialogPromptEl.value || "").slice(0, 200);
+    // ===== 网页搜索（Tavily）=====
+    // 存之前按"真实可用性"收敛：没有 Key 就一定把开关关掉，
+    // 免得存进去一个"开关开了但搜不了"的假状态（运行时虽然也会拦，但存的不该是这种脏值）。
+    settings.searchEnabled = !!(searchEnabledEl && searchEnabledEl.checked);
+    settings.tavilyApiKey = sanitizeKey(tavilyApiKeyEl ? tavilyApiKeyEl.value : "");
+    if (tavilyBaseUrlEl) {
+      const b = String(tavilyBaseUrlEl.value || "").trim();
+      settings.tavilyBaseUrl = /^https:\/\//i.test(b) ? b.replace(/\/+$/, "") : "https://api.tavily.com";
+    }
+    if (tavilyMaxResultsEl) {
+      const n = Number(tavilyMaxResultsEl.value);
+      settings.tavilyMaxResults = Number.isFinite(n) && n >= 1 ? Math.min(10, Math.round(n)) : 5;
+    }
+    if (tavilyDepthEl) settings.tavilyDepth = tavilyDepthEl.value === "advanced" ? "advanced" : "basic";
+    if (tavilyIncludeAnswerEl) settings.tavilyIncludeAnswer = !!tavilyIncludeAnswerEl.checked;
+    if (!searchAvailability(settings).on) settings.searchEnabled = false;
     for (const p of settings.providers) {
       for (const k of p.keys || []) {
         k.value = sanitizeKey(k.value);

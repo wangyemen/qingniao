@@ -6,8 +6,8 @@
 //
 // 隔离底线：一个工作区只能读/操作自己 tabIds 里的标签页，别的工作区的标签页一律拒绝。
 
-import { findProvider, limitsFor } from "../lib/storage.js";
-import { chatStream } from "../lib/api.js";
+import { findProvider, limitsFor, searchAvailability } from "../lib/storage.js";
+import { chatStream, tavilySearch } from "../lib/api.js";
 import {
   extractAction,
   actionLabel,
@@ -1725,7 +1725,95 @@ export class WorkspaceRuntime {
     return { id: alive[0].id, how: "退回第一页" };
   }
 
+  // ===== 网页搜索（Tavily）：AI 主动联网查资料 =====
+  //
+  // 为什么需要它：页面上没有的信息（版本号、价格、新闻、文档、某个站点长什么样、某件事的最新进展）
+  // 模型自己拿不到，以前只能问用户或"猜域名直接点"（一路打开错误页，白烧步骤还经常猜错）。
+  // 现在多一条 search 动作：直接调设置里配的 Tavily 搜索接口，把【搜索结果】交回 AI。
+  //
+  // 硬规则（用户要求）：**没填 Tavily API Key 就一律不可用**，开关只是"用户同意开"这一层。
+  // 两者缺一不可 —— 所以这里读设置一律走 storage.js 的 searchAvailability()，和设置页同一套判断，
+  // 免得"开关开了但没填 Key"变成一处分能搜一处不能搜。
+  async runSearch(action) {
+    // 模型偶尔会把关键词写进 text（别的动作用的是 text）—— 这里容错一下，别白跑一趟
+    const query = String((action && (action.query || action.text)) || "").trim();
+    if (!query) {
+      return {
+        ok: false,
+        msg: "search 动作需要 query（要搜的关键词）",
+        hint: '例如 {"action":"search","query":"青鸟 浏览器助手 最新版本"}',
+      };
+    }
+
+    const settings = await this.ctx.getSettings();
+    const avail = searchAvailability(settings);
+    if (!avail.on) {
+      // 提示要**按缺的是哪一样**来说：缺 Key 让人去填 Key，只是开关没开就别让人再去填一遍
+      const hint =
+        avail.need === "key"
+          ? "去设置 →「网页搜索」填入 Tavily API Key（在 app.tavily.com 注册后拿到），再打开「启用网页搜索」开关。" +
+            "没配好之前请换别的办法：直接问用户，或读当前页面上已有的信息 —— 不要靠猜域名去开一堆错误页。"
+          : "去设置 →「网页搜索」把「启用网页搜索」开关打开（Key 已经填好了）。" +
+            "在那之前请换别的办法：直接问用户，或读当前页面上已有的信息 —— 不要靠猜域名去开一堆错误页。";
+      return { ok: false, msg: `网页搜索未启用（${avail.reason}）`, hint };
+    }
+
+    let res;
+    try {
+      res = await withTimeout(
+        tavilySearch({
+          query,
+          apiKey: settings.tavilyApiKey,
+          baseUrl: settings.tavilyBaseUrl,
+          maxResults: settings.tavilyMaxResults,
+          depth: settings.tavilyDepth,
+          includeAnswer: settings.tavilyIncludeAnswer,
+        }),
+        20000,
+        "网页搜索"
+      );
+    } catch (err) {
+      return {
+        ok: false,
+        msg: "网页搜索失败：" + ((err && err.message) || err),
+        hint:
+          "先看失败原因再决定：Key 无效就去设置页核对；限流就等一会再搜一次；接口连不上就检查 Base URL 或网络。" +
+          "不要拿同一个词反复重发。",
+      };
+    }
+
+    const results = res.results || [];
+    const lines = [];
+    if (res.answer) {
+      lines.push("【Tavily 直答】\n" + String(res.answer).slice(0, 1200));
+    }
+    lines.push(`【搜索结果】关键词「${clip(query, 60)}」，找到 ${results.length} 条：`);
+    results.forEach((r, i) => {
+      lines.push(
+        `【${i + 1}】${r.title}` +
+          (r.url ? `\n  网址：${r.url}` : "") +
+          (r.content ? `\n  摘要：${clip(String(r.content).replace(/\s+/g, " "), 420)}` : "")
+      );
+    });
+    if (!results.length) {
+      lines.push("（这次没有搜到任何结果，可以换几个更具体的关键词再试，或直接告诉用户没查到。）");
+    }
+
+    return {
+      ok: true,
+      msg: `搜索「${clip(query, 30)}」→ 找到 ${results.length} 条结果`,
+      searchText: lines.join("\n").slice(0, 3000),
+      search: { query, count: results.length, answer: res.answer || "" },
+    };
+  }
+
   async runPageAction(tabId, action) {
+    // 网页搜索不碰页面：它和"目标页在不在工作区"无关，所以**放在隔离守卫之前**处理 ——
+    // 否则工作区里没有活页、或目标页正在跳转读不到时，搜索也会被误判成"越区操作"而拒绝。
+    if (action && action.action === "search") {
+      return this.runSearch(action);
+    }
+
     // 隔离守卫：只能操作本工作区的标签页。这是硬底线，绝不能落到别的工作区或用户自己的页面上。
     if (tabId != null && !this.owns(tabId)) {
       return {
@@ -2020,7 +2108,7 @@ export class WorkspaceRuntime {
   }
 
   // ===== 消息组装 =====
-  buildMessages({ pageContext, snapshot, controlOn, userContentOverride, pendingImage, skipElementList }) {
+  buildMessages({ pageContext, snapshot, controlOn, userContentOverride, pendingImage, skipElementList, searchReady }) {
     const msgs = [];
     let system = "你是浏览器侧边栏里的 AI 助手，用简洁的中文回答问题。";
     system += "\n【你的能力】用户消息里可能会附上图片、文档或屏幕截图，你都能直接看到/读到其中的内容。";
@@ -2061,6 +2149,13 @@ export class WorkspaceRuntime {
       system +=
         "\n当前是纯问答模式（「操作」开关未开启）：你只能回答问题、分析内容，不能操作页面。" +
         "如果用户请你操作网页，请说明需要先在面板里打开「操作」开关。";
+      // 网页搜索跟着「操作」开关走（它是动作协议的一部分）。用户明明配好了搜索、却被回一句
+      // "我不能操作页面"是很误导的 —— 这里把原因讲清楚，并告诉他打开开关就能搜。
+      if (searchReady) {
+        system +=
+          "\n（网页搜索也随「操作」开关一起关闭：打开面板上的「操作」切换后，你就能用 " +
+          '{"action":"search","query":"…"} 联网查资料。用户请你"搜一下"时，如实说明这一点即可。）';
+      }
     }
 
     if (pageContext || snapshot) {
@@ -2111,6 +2206,9 @@ export class WorkspaceRuntime {
     }
 
     const settings = await this.ctx.getSettings();
+    // 网页搜索这一轮到底能不能用（没 Key 或开关没开 → 不能用）。
+    // 传进 buildMessages，是为了在「纯问答模式」下把"为什么不能搜"说清楚，而不是笼统回一句"不能操作页面"。
+    const searchReady = searchAvailability(settings).on;
     // 每个工作区可以有自己的模型（用户要求：不同工作区用不同模型，且支持中途更改）
     const pid = this.ws.providerId || settings.activeProviderId;
     const mid = this.ws.modelId || settings.activeModelId;
@@ -2370,6 +2468,7 @@ export class WorkspaceRuntime {
           userContentOverride: step === 0 ? userContent : undefined,
           pendingImage,
           skipElementList: step > 0,
+          searchReady,
         });
         pendingImage = null;
 
@@ -2389,6 +2488,7 @@ export class WorkspaceRuntime {
                 userContentOverride: step === 0 ? userContent : undefined,
                 pendingImage: null,
                 skipElementList: step > 0,
+                searchReady,
               });
               messages.length = 0;
               messages.push(...again);
@@ -2628,7 +2728,8 @@ export class WorkspaceRuntime {
           continue;
         }
 
-        let boundary = await checkTargetBoundary();
+        // 网页搜索不碰页面：不用走"目标页有没有被换掉"的边界检查（搜的是外部资料，与当前页无关）
+        let boundary = action.action === "search" ? null : await checkTargetBoundary();
         if (boundary) {
           const guardCard = ui.addToolCard(action);
           await reportBoundary(guardCard, boundary);
@@ -2664,7 +2765,7 @@ export class WorkspaceRuntime {
           return;
         }
 
-        boundary = await checkTargetBoundary();
+        boundary = action.action === "search" ? null : await checkTargetBoundary();
         if (boundary) {
           await reportBoundary(card, boundary);
           continue;
@@ -2696,7 +2797,8 @@ export class WorkspaceRuntime {
           }
         }
 
-        await setBanner(tabId, true);
+        // 网页搜索不碰页面：不需要"AI 正在操控页面"的横条与心跳（它不读页面、也不操作页面）
+        if (action.action !== "search") await setBanner(tabId, true);
         // 记下动作时刻：之后只有"这之后"新开的子标签页才算"上一步开了新页"
         lastActionAt = Date.now();
         // 同时记到运行时上（侧栏判断"这个新页是不是 AI 弹出来的"要用它）
@@ -2759,7 +2861,8 @@ export class WorkspaceRuntime {
           return;
         }
 
-        if (["wait", "scroll", "extract"].includes(action.action)) {
+        // search 不修改页面，跟 wait/scroll/extract 一样：不算"一次成功的页面操作"，不记进防重放记忆
+        if (["wait", "scroll", "extract", "search"].includes(action.action)) {
           lastOkAction = null;
         } else if (result.ok && ["click", "press", "check", "select", "fill"].includes(action.action)) {
           lastOkAction = { key: actionKey, at: Date.now() };
@@ -2778,13 +2881,18 @@ export class WorkspaceRuntime {
         this.targetPageLabel = (snapshot?.title || targetTab?.title || "").slice(0, 42);
 
         let resultMsg = `【动作执行结果】${result.ok ? "成功" : "失败"}：${result.msg || ""}`;
-        // 回显"这一步作用在哪一页"（多页时用户和 AI 都能一眼核对，防止串页）
-        try {
-          const acted = await chrome.tabs.get(tabId);
-          const ttl = (acted && acted.title) || (acted && acted.url) || "未命名";
-          resultMsg += `\n本步作用在：id=${tabId}「${String(ttl).slice(0, 30)}」`;
-        } catch (_) {
-          resultMsg += `\n本步作用在：id=${tabId}（该页已关闭或不可读）`;
+        // 回显"这一步作用在哪一页"（多页时用户和 AI 都能一眼核对，防止串页）。
+        // 网页搜索不作用于任何页面 —— 照抄一句"本步作用在 id=…"只会误导，明确说清楚它没碰页面。
+        if (action.action === "search") {
+          resultMsg += "\n（网页搜索不作用于页面：这是外部检索结果，页面上的元素编号/状态没变）";
+        } else {
+          try {
+            const acted = await chrome.tabs.get(tabId);
+            const ttl = (acted && acted.title) || (acted && acted.url) || "未命名";
+            resultMsg += `\n本步作用在：id=${tabId}「${String(ttl).slice(0, 30)}」`;
+          } catch (_) {
+            resultMsg += `\n本步作用在：id=${tabId}（该页已关闭或不可读）`;
+          }
         }
         if (result.hint) resultMsg += `\n建议：${result.hint}`;
         if (result.navigated) {
@@ -2795,6 +2903,10 @@ export class WorkspaceRuntime {
             '\n注意：页面仍在加载中，先不要判断成败、也不要重复点击；可先输出 {"action":"wait","ms":1500} 等待后再观察。';
         }
         if (result.data) resultMsg += `\n【提取内容】\n${String(result.data).slice(0, 2000)}`;
+        if (result.searchText) {
+          // 搜索结果是给 AI 用的外部资料，单独成节，和"页面上读到的内容"分开，免得混在一起
+          resultMsg += `\n【搜索结果】\n${String(result.searchText).slice(0, 3000)}`;
+        }
 
         if (result.screenshot) {
           if (modelVision && shotBudget > 0) {
