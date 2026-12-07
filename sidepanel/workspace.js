@@ -2686,6 +2686,39 @@ export class WorkspaceRuntime {
           this.setStatus("目标页已变化，动作未执行", "");
         };
 
+        // ===== 「操作」关着 = 纯问答模式：动作一律不执行（click 也好 search 也好）=====
+        //
+        // 为什么必须硬拦：以前这里只靠**提示词**约束（关掉「操作」时系统提示里不给动作协议），
+        // 模型要是凭上一轮的记忆硬写一个动作块，照样会被执行 —— 这个开关就名存实亡，
+        // 用户"关了操作却看见页面被点"就是这种情形。用户明确要求：搜索这类能力归「操作」开关管，
+        // 那这里就不能只靠嘴说。拦掉之后，"纯问答模式"才是真的纯问答。
+        if (!controlOn) {
+          ui.setAnswer(preText);
+          ui.setMeta(metaText);
+          this.session.messages.push({
+            role: "assistant",
+            content: acc,
+            finalText,
+            reasoning: reasoningAcc || undefined,
+            meta: metaText,
+            steps: [],
+          });
+          this.session.messages.push({
+            role: "user",
+            content:
+              `【动作执行结果】未执行：面板上的「操作」开关关着（当前是纯问答模式），` +
+              `所以这个 ${action.action} 动作没有跑。` +
+              "\n要让我操作页面或联网搜索，请先打开面板上的「操作」开关，再把要求说一次；" +
+              "如果只是回答问题，直接给文字结论就行，不用输出动作块。",
+            isActionResult: true,
+          });
+          await this.ctx.saveSession(this.session);
+          this.setStatus("纯问答模式：动作未执行", "");
+          // 也给用户留一句可见的话：不然他只看到模型说"我搜一下"然后什么都没发生
+          this.addNoteBubble("纯问答模式：「操作」开关关着，动作没有执行（要操作或搜索请先打开「操作」）");
+          return;
+        }
+
         ui.setAnswer(preText);
         ui.setMeta(metaText);
 

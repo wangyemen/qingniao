@@ -1754,6 +1754,40 @@ check(
   JSON.stringify(sv.last)
 );
 
+// ⑤ 「操作」关着 = 纯问答模式：**动作一律不执行**（连 search 也不许跑）
+// 用户选择：搜索归「操作」开关管。所以这里要证明开关真的管用 ——
+// 以前只靠提示词约束，模型凭记忆硬写一个动作块照样会被执行（那个开关就名存实亡）。
+const p1TabId = await pageB.evaluate(
+  (port) => chrome.tabs.query({ url: `http://127.0.0.1:${port}/page1.html` }).then((t) => t[0] && t[0].id),
+  PORT
+);
+await pageB.evaluate(() => {
+  const t = document.getElementById("ctlToggle");
+  if (t && t.checked) {
+    t.checked = false;
+    t.dispatchEvent(new Event("change"));
+  }
+  window.__tavilyCalls = 0;
+});
+await sleep(400);
+await send("关掉操作也帮我搜一下青鸟的最新版本", "好。");
+const pureText = await wsSessionText(p1TabId);
+const pureCalls = await pageB.evaluate(() => window.__tavilyCalls);
+check(
+  "「操作」关着时动作被硬拦（纯问答模式，连 search 也不跑）",
+  /纯问答模式/.test(pureText) && /未执行/.test(pureText) && /search/.test(pureText),
+  JSON.stringify((pureText.match(/【动作执行结果】未执行[^\n]*/) || [])[0] || "")
+);
+check("硬拦之后也没有偷偷发出 Tavily 请求", pureCalls === 0, "calls=" + pureCalls);
+
+await pageB.evaluate(() => {
+  const t = document.getElementById("ctlToggle");
+  if (t && !t.checked) {
+    t.checked = true;
+    t.dispatchEvent(new Event("change"));
+  }
+});
+
 await pageB.evaluate(() => {
   window.__responder = null;
 });
